@@ -1,0 +1,23 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Esperimenti
+results/
+state/
+plots/
+
+*.csv
+*.png
+
+# Blockchain
+blockchain/node_modules/
+blockchain/build/
+
+# VSCode
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
