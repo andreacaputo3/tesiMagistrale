@@ -70,12 +70,14 @@ contract DecentralizedFL is Ownable {
     mapping(address => bool) public walletRegistered;
 
     mapping(uint256 => mapping(uint256 => uint256)) public clientContribution;
+    mapping(uint256 => mapping(uint256 => bool)) public contributionSet;
+    mapping(uint256 => mapping(uint256 => uint256)) public performanceScores;
 
     uint256[] public voters;
 
     uint256 public minClientsPerRound = 2;
     uint256 public phaseDuration = 120 seconds;
-    uint256 public minTrustForAggregation = 10;
+    uint256 public minTrustForAggregation = 30;
 
     uint256 public emaAlpha = 80;
 
@@ -90,6 +92,18 @@ contract DecentralizedFL is Ownable {
     event TrustUpdated(uint256 clientId, uint256 oldTrust, uint256 newTrust);
     event RewardDistributed(uint256 clientId, uint256 amount);
     event PerformanceScored(uint256 roundId, uint256 clientId, uint256 perfScore);
+
+    modifier onlyCurrentAggregator() {
+        require(
+            currentRound.phase == RoundPhase.AGGREGATION,
+            "Not in aggregation phase"
+        );
+        require(
+            msg.sender == clients[currentRound.aggregatorId].wallet,
+            "Only current aggregator"
+        );
+        _;
+    }
 
     // CONSTRUCTOR
 
@@ -109,7 +123,10 @@ contract DecentralizedFL is Ownable {
     // CLIENT MANAGEMENT
 
     function registerClient(uint256 _clientId, address _wallet) public {
+        require(_wallet != address(0), "Invalid wallet");
+        require(msg.sender == _wallet, "Wallet must self-register");
         require(!clients[_clientId].registered, "Already registered");
+        require(!walletRegistered[_wallet], "Wallet already registered");
 
         clients[_clientId] = Client({
             totalScore: 0,
@@ -323,25 +340,28 @@ contract DecentralizedFL is Ownable {
         require(block.timestamp >= currentRound.phaseDeadline, "Validation phase not ended");
 
         uint256 roundId = currentRound.roundId;
-        bool accepted = approvalCount[roundId] >= rejectionCount[roundId];
+        bool accepted = approvalCount[roundId] > rejectionCount[roundId];
 
         require(voters.length > 0, "No validators");
 
+
         uint256 sumAcc = 0;
         for (uint256 i = 0; i < voters.length; i++) {
-            sumAcc += clientAccuracy[roundId][voters[i]];
+            uint256 cid = voters[i];
+            sumAcc += clientAccuracy[roundId][cid];
         }
-        uint256 avgAcc = voters.length > 0 ? sumAcc / voters.length : 0;
+        uint256 avgAcc = sumAcc / voters.length;
 
         // Aggiorna trust votanti tramite EMA
         for (uint256 i = 0; i < voters.length; i++) {
             uint256 cid = voters[i];
+            bool alignedWithConsensus = validationVotes[roundId][cid] == accepted;
             _updateTrustEMA(
                 cid,
                 roundId,
                 clientAccuracy[roundId][cid],
                 clientLoss[roundId][cid],
-                validationVotes[roundId][cid],
+                alignedWithConsensus,
                 avgAcc
             );
         }
@@ -378,7 +398,7 @@ contract DecentralizedFL is Ownable {
             emit TrustUpdated(agg, oldTrust, newTrust);
         }
 
-        _distributeRewards(roundId, accepted, avgAcc);
+        _distributeRewards(roundId, accepted);
 
         currentRound.finalized = true;
         currentRound.phase = RoundPhase.COMPLETE;
@@ -402,13 +422,13 @@ contract DecentralizedFL is Ownable {
         uint256 cid,
         uint256 acc,
         uint256 loss,
-        bool approved,
+        bool alignedWithConsensus,
         uint256 avgAcc
     ) internal view returns (uint256) {
         int256 score = 0;
 
-        if (approved) {
-            score += 50;
+        if (alignedWithConsensus) {
+            score += 40;
         } else {
             score -= 30;
         }
@@ -420,9 +440,7 @@ contract DecentralizedFL is Ownable {
         }
 
         uint256 contrib = clientContribution[roundId][cid];
-        if (contrib >= 70) {
-            score += 20;
-        }
+        score += int256((contrib * 30) / 100);
 
         if (loss > 10000) {
             score -= 50;
@@ -438,13 +456,13 @@ contract DecentralizedFL is Ownable {
         uint256 roundId,
         uint256 acc,
         uint256 loss,
-        bool approved,
+        bool alignedWithConsensus,
         uint256 avgAcc
     ) internal {
         uint256 oldTrust = clients[cid].trust;
 
         uint256 perfScore = _computePerformanceScore(
-            roundId, cid, acc, loss, approved, avgAcc
+            roundId, cid, acc, loss, alignedWithConsensus, avgAcc
         );
 
         uint256 newTrust = (emaAlpha * oldTrust + (100 - emaAlpha) * perfScore) / 100;
@@ -454,26 +472,35 @@ contract DecentralizedFL is Ownable {
 
         clients[cid].trust = newTrust;
 
+        clients[cid].totalScore += perfScore;
+        performanceScores[roundId][cid] = perfScore;
+
         emit TrustUpdated(cid, oldTrust, newTrust);
         emit PerformanceScored(roundId, cid, perfScore);
     }
 
     // TRUST MANAGEMENT
 
-    function penalizeClient(uint256 cid, uint256 factor) public {
+    function penalizeClient(
+        uint256 cid,
+        uint256 factor
+    ) public onlyCurrentAggregator {
         require(clients[cid].registered, "Not registered");
-        require(factor < 100, "Use rewardClient for trust increase");
+        require(factor > 0 && factor < 100, "Invalid penalty factor");
 
         uint256 oldTrust = clients[cid].trust;
-        // uint256 newTrust = (oldTrust * factor) / 100;
         uint256 newTrust = (oldTrust * (100 - factor)) / 100;
         if (newTrust < 10) newTrust = 10;
         clients[cid].trust = newTrust;
         emit TrustUpdated(cid, oldTrust, newTrust);
     }
 
-    function rewardClient(uint256 cid, uint256 bonus) public {
+    function rewardClient(
+        uint256 cid,
+        uint256 bonus
+    ) public onlyCurrentAggregator {
         require(clients[cid].registered, "Not registered");
+        require(bonus > 0 && bonus <= 20, "Invalid trust bonus");
 
         uint256 oldTrust = clients[cid].trust;
         uint256 newTrust = oldTrust + bonus;
@@ -482,22 +509,29 @@ contract DecentralizedFL is Ownable {
         emit TrustUpdated(cid, oldTrust, newTrust);
     }
 
-    function setContribution(uint256 roundId, uint256 cid, uint256 contrib) public {
-        require(
-            msg.sender == clients[currentRound.aggregatorId].wallet,
-            "Only aggregator"
-        );
+    function setContribution(
+        uint256 roundId,
+        uint256 cid,
+        uint256 contrib
+    ) public onlyCurrentAggregator {
+        require(roundId == currentRound.roundId, "Invalid round");
+        require(submissions[roundId][cid].submitted, "Client did not submit");
+        require(!contributionSet[roundId][cid], "Contribution already set");
+
         if (contrib > 100) contrib = 100;
+
         clientContribution[roundId][cid] = contrib;
+        contributionSet[roundId][cid] = true;
     }
 
     // REWARDS
 
     function _distributeRewards(
         uint256 _roundId,
-        bool accepted,
-        uint256 avgAcc
+        bool accepted
     ) internal {
+        if (!accepted) return;
+
         uint256 baseReward = 50;
 
         for (uint256 i = 0; i < activeClientIds.length; i++) {

@@ -47,12 +47,25 @@ Persistenza dello stato locale dei client.
 
 ## Installazione
 
+## 0. Clonazione repository
+
+git clone https://github.com/andreacaputo3/tesiMagistrale.git
+cd tesiMagistrale
+
 ### 1. Creazione ambiente virtuale
 
 py -3.11 -m venv venv
-.\venv\Scripts\activate
+.\venv\Scripts\activate 
+
+in macOS linux:
+python3.11 -m venv venv
+source venv/bin/activate
 
 pip install -r requirements.txt
+
+cd blockchain
+npm install
+cd ..
 
 ### 2. Avvio Ganache
 
@@ -85,19 +98,19 @@ Aprire tre terminali distinti.
 
 .\venv\Scripts\activate
 cd fl
-python main.py --cid 0 --num_clients 3 --max_rounds 5
+python main.py --cid 0 --num_clients 3 --max_rounds 10
 
 ### Client 1
 
 .\venv\Scripts\activate
 cd fl
-python main.py --cid 1 --num_clients 3 --max_rounds 5
+python main.py --cid 1 --num_clients 3 --max_rounds 10
 
 ### Client 2 (malevolo)
 
 .\venv\Scripts\activate
 cd fl
-python main.py --cid 2 --num_clients 3 --malicious --max_rounds 5
+python main.py --cid 2 --num_clients 3 --malicious --max_rounds 10
 
 ## Output generati
 

@@ -62,8 +62,6 @@ class DecentralizedClient:
 
         self._dist_history: List[float] = []
 
-        self._cosine_history: Dict[int, List[float]] = {}
-
         self._register()
         self._load_state()
 
@@ -94,10 +92,7 @@ class DecentralizedClient:
             "last_global_weights": [
                 w.tolist() for w in self._last_global_weights
             ] if hasattr(self, "_last_global_weights") else None,
-            "dist_history": self._dist_history,
-            "cosine_history": {
-                str(k): v for k, v in self._cosine_history.items()
-            }
+            "dist_history": self._dist_history
         }
         save_state(self.client_id, state)
         print(f"[Client {self.client_id}] Stato salvato (round={self.last_seen_round})")
@@ -128,15 +123,9 @@ class DecentralizedClient:
         if state.get("dist_history"):
             self._dist_history = state["dist_history"]
 
-        if state.get("cosine_history"):
-            self._cosine_history = {
-                int(k): v for k, v in state["cosine_history"].items()
-            }
-
         print(f"[Client {self.client_id}] Stato caricato: "
               f"ultimo round visto = {self.last_seen_round} | "
-              f"dist_history len = {len(self._dist_history)} | "
-              f"cosine_history clients = {list(self._cosine_history.keys())}")
+              f"dist_history len = {len(self._dist_history)}")
 
     def _load_historical_metrics(self) -> Dict[str, List[float]]:
         filename = result_path(
@@ -216,10 +205,7 @@ class DecentralizedClient:
 
         print(f"[Client {self.client_id}] Trust/reward history salvato per round {round_id}")
 
-    def _evaluate_global_model(self, cid: str):
-        round_info = self.bc.get_round_info()
-        round_id = round_info["round_id"]
-        aggregator_id = round_info["aggregator_id"]
+    def _evaluate_global_model(self, cid: str, round_id: int, aggregator_id: int):
         weights = self.ipfs.retrieve_weights(cid)
         loss, acc = self.evaluate_model(weights)
 
@@ -248,40 +234,14 @@ class DecentralizedClient:
     def cosine_similarity(self, w1: List[np.ndarray], w2: List[np.ndarray]) -> float:
         return weights_cosine_similarity(w1, w2)
 
-    def _historical_cosine_consistency(self, cid: int) -> Optional[Dict]:
-        history = self._cosine_history.get(cid, [])
-
-        if len(history) < 2:
-            return None
-
-        arr = np.array(history, dtype=np.float64)
-
-        mean_sim = float(np.mean(arr))
-        std_sim = float(np.std(arr))
-
-        lambda_penalty = 2.0
-
-        score = mean_sim * np.exp(-lambda_penalty * std_sim)
-
-        score = float(np.clip(score, 0.0, 1.0))
-
-        return {
-            "mean": mean_sim,
-            "std": std_sim,
-            "stability": float(np.exp(-lambda_penalty * std_sim)),
-            "score": score,
-            "lambda": lambda_penalty,
-            "n_rounds": len(history)
-        }
-
     def aggregate_models(
         self,
         submissions: List[Tuple[int, List[np.ndarray], int, int, int]]
-    ) -> List[np.ndarray]:
+    ) -> Tuple[List[np.ndarray], Dict[int, float], float, set[int]]:
 
         print("\n[Aggregator] ===== ROBUST AGGREGATION =====")
 
-        if len(submissions) == 0:
+        if not submissions:
             raise ValueError("No submissions to aggregate")
 
         models = [weights for _, weights, _, _, _ in submissions]
@@ -289,7 +249,11 @@ class DecentralizedClient:
 
         reference = coordinate_wise_median(models)
 
-        distances = [model_distance(m, reference) for m in models]
+        distances = [model_distance(model, reference) for model in models]
+        distances_by_client = {
+            submissions[i][0]: float(distances[i])
+            for i in range(len(submissions))
+        }
 
         dist_threshold = mad_threshold(
             distances,
@@ -297,20 +261,26 @@ class DecentralizedClient:
             direction="upper"
         )
 
+        median_dist = float(np.median(distances))
+        relative_threshold = median_dist * 2.5
+
         if dist_threshold is None:
-            median_dist = float(np.median(distances))
             dist_threshold = median_dist * 3.0 if median_dist > 0 else 50.0
-            dist_threshold = max(dist_threshold, MIN_DISTANCE_THRESHOLD)
+            dist_threshold = max(float(dist_threshold), relative_threshold, MIN_DISTANCE_THRESHOLD)
             print("[DEBUG] L2 threshold: fallback median-based")
         else:
+            dist_threshold = max(float(dist_threshold), relative_threshold, MIN_DISTANCE_THRESHOLD)
             print("[DEBUG] L2 threshold: MAD-based")
 
-        threshold = dist_threshold
+        threshold = float(dist_threshold)
 
         print(f"[DEBUG] distances={[f'{d:.1f}' for d in distances]}")
         print(f"[DEBUG] threshold={threshold:.4f}")
 
-        similarities = [self.cosine_similarity(m, reference) for m in models]
+        similarities = [
+            self.cosine_similarity(model, reference)
+            for model in models
+        ]
 
         sim_threshold = mad_threshold(
             similarities,
@@ -320,11 +290,11 @@ class DecentralizedClient:
 
         if sim_threshold is None:
             sim_threshold = COSINE_FALLBACK_THRESHOLD
-            print("[DEBUG] cosine threshold: fallback fixed=0.3")
+            print("[DEBUG] cosine threshold: fallback fixed")
         else:
             print("[DEBUG] cosine threshold: MAD-based")
 
-        sim_threshold = max(-1.0, min(sim_threshold, 0.95))
+        sim_threshold = max(-1.0, min(float(sim_threshold), 0.95))
 
         print(f"[DEBUG] similarities={[f'{s:.3f}' for s in similarities]}")
         print(f"[DEBUG] sim_threshold={sim_threshold:.4f}")
@@ -333,122 +303,120 @@ class DecentralizedClient:
         debug_round_id = self.bc.get_round_info()["round_id"]
 
         for i, (cid, weights, num_examples, loss, acc) in enumerate(submissions):
+            distance = distances[i]
+            similarity = similarities[i]
 
-            sim = similarities[i]
-            
-            if cid not in self._cosine_history:
-                self._cosine_history[cid] = []
-            self._cosine_history[cid].append(sim)
-
-            # Outlier check distanza L2
-            if distances[i] > threshold:
-                print(f"[SECURITY] Client {cid} OUTLIER "
-                      f"(dist={distances[i]:.1f} > {threshold:.1f}) → penalizzazione!")
+            if distance > threshold:
+                print(
+                    f"[SECURITY] Client {cid} OUTLIER "
+                    f"(dist={distance:.1f} > {threshold:.1f}) → penalizzazione!"
+                )
                 log_aggregation_decision(
-                    debug_round_id, cid, distances[i], threshold, sim,
+                    debug_round_id, cid, distance, threshold, similarity,
                     sim_threshold, "REJECT", "distance_outlier"
                 )
                 try:
                     self.bc.penalize_client(cid, 15)
-                except Exception as e:
-                    print(f"[ERROR] penalize failed: {e}")
+                except Exception as exc:
+                    print(f"[ERROR] penalize failed: {exc}")
                 continue
 
-            # Cosine similarity check
-            if sim < sim_threshold:
-                print(f"[SECURITY] Client {cid} LOW SIMILARITY ({sim:.3f}) → scartato")
+            if similarity < sim_threshold:
+                print(
+                    f"[SECURITY] Client {cid} LOW SIMILARITY "
+                    f"({similarity:.3f} < {sim_threshold:.3f}) → scartato"
+                )
                 log_aggregation_decision(
-                    debug_round_id, cid, distances[i], threshold, sim,
+                    debug_round_id, cid, distance, threshold, similarity,
                     sim_threshold, "REJECT", "low_cosine_similarity"
                 )
                 try:
                     self.bc.penalize_client(cid, 20)
-                except Exception as e:
-                    print(f"[ERROR] penalize failed: {e}")
+                except Exception as exc:
+                    print(f"[ERROR] penalize failed: {exc}")
                 continue
 
-            # Bonus trust per client vicini al consenso
-            if distances[i] < threshold * 0.4:
-                print(f"[BONUS] Client {cid} vicino al consenso "
-                      f"(dist={distances[i]:.1f}) → bonus trust")
+            real_loss = loss / 1000.0 if loss is not None else None
+            if real_loss is not None and real_loss > 10:
+                print(
+                    f"[SECURITY] Client {cid} loss gravemente anomala "
+                    f"({real_loss:.4f}) → scartato"
+                )
+                log_aggregation_decision(
+                    debug_round_id, cid, distance, threshold, similarity,
+                    sim_threshold, "REJECT", "abnormal_loss"
+                )
+                try:
+                    self.bc.penalize_client(cid, 10)
+                except Exception as exc:
+                    print(f"[ERROR] penalize failed: {exc}")
+                continue
+
+            if distance < threshold * 0.4:
+                print(
+                    f"[BONUS] Client {cid} vicino al consenso "
+                    f"(dist={distance:.1f}) → bonus trust"
+                )
                 try:
                     self.bc.reward_client(cid, 5)
-                except Exception as e:
-                    print(f"[ERROR] bonus failed: {e}")
+                except Exception as exc:
+                    print(f"[ERROR] bonus failed: {exc}")
 
             log_aggregation_decision(
-                debug_round_id, cid, distances[i], threshold, sim,
+                debug_round_id, cid, distance, threshold, similarity,
                 sim_threshold, "ACCEPT", "passed_filters"
             )
-            filtered_submissions.append((cid, weights, num_examples, loss, acc, sim))
+            filtered_submissions.append(
+                (cid, weights, num_examples, loss, acc, similarity)
+            )
 
-        if len(filtered_submissions) == 0:
-            print("[Aggregator] Tutti filtrati → fallback mediana coordinata pura")
-            return reference
-        
+        if not filtered_submissions:
+            print(
+                "[Aggregator] Tutti filtrati → fallback mediana coordinata; "
+                "tutti i Contribution Score saranno zero"
+            )
+            return reference, distances_by_client, threshold, set()
+
         weighted_weights = []
         total_weight = 0.0
+        accepted_client_ids: set[int] = set()
 
-        for cid, weights, num_examples, loss, acc, sim in filtered_submissions:
-
-            if loss is not None:
-                loss = loss / 1000.0
-            if acc is not None:
-                acc = acc / 100.0
-
+        for cid, weights, num_examples, loss, acc, similarity in filtered_submissions:
             client_info = self.bc.get_client(cid)
             base_trust = client_info["trust"] / 100.0
             effective_trust = max(base_trust, 0.10)
 
-            if loss is not None and loss > 10:
-                print(f"[SECURITY] Client {cid} loss gravemente anomala ({loss:.4f})")
-                try:
-                    self.bc.penalize_client(cid, 10)
-                except Exception as e:
-                    print(f"[ERROR] penalize failed: {e}")
+            weight = (effective_trust ** 2) * num_examples
+
+            print(
+                f"[Aggregator] Client {cid} trust={base_trust:.3f} "
+                f"eff={effective_trust:.3f} samples={num_examples} "
+                f"weight={weight:.2f}"
+            )
+
+            if weight <= 0:
                 continue
-
-            consistency_info = self._historical_cosine_consistency(cid)
-            if consistency_info is not None:
-                consistency_multiplier = 0.5 + 0.5 * consistency_info["score"]
-                print(f"[Aggregator] Client {cid} cosine_history: "
-                    f"mean={consistency_info['mean']:.3f} "
-                    f"std={consistency_info['std']:.3f} "
-                    f"stability={consistency_info['stability']:.3f} "
-                    f"score={consistency_info['score']:.3f} "
-                    f"lambda={consistency_info['lambda']:.1f} "
-                    f"multiplier={consistency_multiplier:.3f} "
-                    f"(n={consistency_info['n_rounds']} rounds)")
-
-            else:
-                consistency_multiplier = 1.0
-                print(f"[Aggregator] Client {cid} cosine_history: "
-                      f"storia insufficiente → multiplier=1.0")
-
-            weight = (effective_trust ** 2) * num_examples * consistency_multiplier
-            print(f"[Aggregator] Client {cid} trust={base_trust:.3f} "
-                  f"eff={effective_trust:.3f} weight={weight:.2f}")
 
             weighted_weights.append((weights, weight))
             total_weight += weight
+            accepted_client_ids.add(cid)
 
-        if total_weight == 0:
-            print("[Aggregator] Nessun peso valido → fallback mediana coordinata pura")
-            return reference
+        if total_weight <= 0:
+            print(
+                "[Aggregator] Nessun peso valido → fallback mediana coordinata; "
+                "tutti i Contribution Score saranno zero"
+            )
+            return reference, distances_by_client, threshold, set()
 
         aggregated = []
-        for i in range(num_layers):
-            layer_sum = sum(w * weights[i] for weights, w in weighted_weights)
+        for layer_index in range(num_layers):
+            layer_sum = sum(
+                client_weight * client_weights[layer_index]
+                for client_weights, client_weight in weighted_weights
+            )
             aggregated.append(layer_sum / total_weight)
 
-        print("\n[Aggregator] Calcolo contributi:")
-        for item in submissions:
-            cid, weights = item[0], item[1]
-            dist = model_distance(weights, aggregated)
-            contribution = max(0, 100 - int(dist))
-            print(f" - Client {cid}: dist={dist:.4f} → contrib={contribution}")
-
-        return aggregated
+        return aggregated, distances_by_client, threshold, accepted_client_ids
 
     # MAIN LOOP
 
@@ -603,11 +571,22 @@ class DecentralizedClient:
                     print("\n================ GLOBAL MODEL FETCH =================")
                     print(f"[Client {self.client_id}] Round: {round_id} | CID: {global_cid}")
                     print("===================================================")
-                    self._evaluate_global_model(global_cid)
+                    self._evaluate_global_model(global_cid,  round_id, round_info["aggregator_id"])
                 else:
                     print(f"[Client {self.client_id}] Global CID non disponibile")
                 self._evaluated_this_round = True
 
+            if (
+                self.max_rounds is not None
+                and round_id >= self.max_rounds
+            ):
+                print(
+                    f"[Client {self.client_id}] Completati "
+                    f"{self.max_rounds} round → STOP"
+                )
+
+                self.running = False
+                return
             active_clients = self.bc.get_active_clients()
             leader = sorted(active_clients)[round_id % len(active_clients)]
             if self.client_id == leader:
@@ -628,41 +607,87 @@ class DecentralizedClient:
 
         for cid in active_clients:
             sub = self.bc.get_submission(round_id, cid)
-            if sub["submitted"]:
-                try:
-                    weights = self.ipfs.retrieve_weights(sub["ipfs_cid"])
-                    if not is_finite_model(weights):
-                        print(f"[SECURITY] Client {cid} invalid weights → scartato")
-                        try:
-                            self.bc.penalize_client(cid, 10)
-                        except Exception as e:
-                            print(f"[ERROR] penalize failed: {e}")
-                        continue
-                    submissions.append((
-                        cid, weights,
-                        sub["num_examples"], sub["loss"], sub["accuracy"]
-                    ))
-                except Exception as e:
-                    print(f"[Aggregator] Errore recupero {cid}: {e}")
+            if not sub["submitted"]:
+                continue
+
+            try:
+                weights = self.ipfs.retrieve_weights(sub["ipfs_cid"])
+
+                if not is_finite_model(weights):
+                    print(f"[SECURITY] Client {cid} invalid weights → scartato")
+                    try:
+                        self.bc.penalize_client(cid, 10)
+                    except Exception as exc:
+                        print(f"[ERROR] penalize failed: {exc}")
+                    continue
+
+                submissions.append((
+                    cid,
+                    weights,
+                    sub["num_examples"],
+                    sub["loss"],
+                    sub["accuracy"]
+                ))
+            except Exception as exc:
+                print(f"[Aggregator] Errore recupero {cid}: {exc}")
 
         print(f"[Aggregator] Aggregando {len(submissions)} modelli...")
 
-        global_weights = self.aggregate_models(submissions)
-        if global_weights is None:
-            print("[Aggregator] Aggregazione fallita, salto round")
+        if not submissions:
+            print("[Aggregator] Nessuna submission valida: aggregazione annullata")
             return
 
+        (
+            global_weights,
+            reference_distances,
+            contribution_threshold,
+            accepted_client_ids
+        ) = self.aggregate_models(submissions)
+
         print("\n[Aggregator] Calcolo contributi finali:")
-        for cid, weights, n, loss, acc in submissions:
-            dist = model_distance(weights, global_weights)
-            contribution = max(0, 100 - int(dist))
-            print(f" - Client {cid}: dist={dist:.4f} → contrib={contribution}")
+        safe_threshold = max(float(contribution_threshold), 1e-8)
+
+        for cid, weights, num_examples, loss, acc in submissions:
+            reference_distance = reference_distances.get(cid)
+
+            if reference_distance is None:
+                contribution = 0
+                status = "MISSING_DISTANCE"
+            elif cid not in accepted_client_ids:
+                contribution = 0
+                status = "REJECTED"
+            else:
+                normalized_distance = min(
+                    reference_distance / safe_threshold,
+                    1.0
+                )
+                contribution = round(
+                    100.0 * (1.0 - 0.5 * normalized_distance)
+                )
+                contribution = max(0, min(100, contribution))
+                status = "ACCEPTED"
+
+            distance_text = (
+                f"{reference_distance:.4f}"
+                if reference_distance is not None
+                else "N/A"
+            )
+
+            print(
+                f" - Client {cid}: dist_ref={distance_text} | "
+                f"threshold={safe_threshold:.4f} | "
+                f"status={status} | contrib={contribution}"
+            )
+
             try:
-                self.bc.contract.functions.setContribution(
+                tx_hash = self.bc.contract.functions.setContribution(
                     round_id, cid, contribution
-                ).transact()
-            except Exception as e:
-                print(f"[ERROR] contribution set failed: {e}")
+                ).transact({"from": self.bc.account})
+                self.bc.w3.eth.wait_for_transaction_receipt(tx_hash)
+            except Exception as exc:
+                print(
+                    f"[ERROR] contribution set failed per client {cid}: {exc}"
+                )
 
         global_cid = self.ipfs.store_weights(global_weights)
         global_hash = self.ipfs.compute_hash(global_weights)
@@ -671,12 +696,18 @@ class DecentralizedClient:
         print(f"[Aggregator] GLOBAL HASH: {global_hash.hex()[:16]}...")
 
         self.bc.submit_aggregation(global_hash, global_cid)
-        print(f"[Aggregator] Aggregazione inviata (CID: {global_cid[:16]}...)")
+        print(
+            f"[Aggregator] Aggregazione inviata "
+            f"(CID: {global_cid[:16]}...)"
+        )
 
         print("\n[Aggregator] Dettaglio trust client:")
-        for cid, weights, n, loss, acc in submissions:
+        for cid, weights, num_examples, loss, acc in submissions:
             trust = self.bc.get_client(cid)["trust"]
-            print(f" - Client {cid}: samples={n}, trust={trust}")
+            print(
+                f" - Client {cid}: samples={num_examples}, trust={trust}, "
+                f"included={cid in accepted_client_ids}"
+            )
 
     def _validate_and_vote(self, round_id: int):
         try:
